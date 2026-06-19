@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>قارئ ملفات Apple Binary Plist</title>
+    <style>
+        body { font-family: Tahoma, sans-serif; padding: 20px; background-color: #f4f4f9; }
+        .container { max-width: 800px; margin: 0 auto; background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        h2 { color: #333; }
+        input[type="file"] { margin-bottom: 20px; padding: 10px; border: 1px solid #ccc; width: 100%; box-sizing: border-box; }
+        pre { background: #272822; color: #f8f8f2; padding: 15px; border-radius: 5px; overflow-x: auto; max-height: 500px; direction: ltr; text-align: left; }
+        .error { color: red; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>أداة فك تشفير Bplist00</h2>
+    <p>اختر ملف bplist00 (أو الملفات المشفرة التي سحبتها من النسخة الاحتياطية) لعرض محتواها:</p>
+    
+    <input type="file" id="fileInput" multiple>
+    
+    <h3>النتيجة (JSON):</h3>
+    <pre id="output">انتظر اختيار الملف...</pre>
+</div>
+
+<script>
+// دالة التحليل المعدلة للعمل مع متصفحات الويب (بدون Node.js)
+function parseBplist(arrayBuffer) {
+    const buf = new Uint8Array(arrayBuffer);
+    if (buf.length < 40) throw new Error('الملف صغير جداً ولا يطابق هيكل bplist');
+
+    // قراءة أول 8 بايت للتحقق من الترويسة (Magic Header)
+    let magic = '';
+    for (let i = 0; i < 8; i++) {
+        magic += String.fromCharCode(buf[i]);
+    }
+    if (magic !== 'bplist00') throw new Error('هذا الملف ليس بصيغة bplist00');
+
+    const trailer = buf.slice(buf.length - 32);
+    const offsetIntSize = trailer[6];
+    const objectRefSize = trailer[7];
+    const numObjects = readUInt(trailer, 8, 8);
+    const topObject = readUInt(trailer, 16, 8);
+    const offsetTableOffset = readUInt(trailer, 24, 8);
+
+    function readUInt(b, offset, size) {
+        let val = 0n;
+        for (let i = 0; i < size; i++) {
+            val = (val << 8n) | BigInt(b[offset + i]);
+        }
+        return val;
+    }
+
+    function toNum(big) {
+        if (big <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(big);
+        return big; 
+    }
+
+    const offsetTable = [];
+    for (let i = 0; i < Number(numObjects); i++) {
+        const off = readUInt(buf, Number(offsetTableOffset) + i * offsetIntSize, offsetIntSize);
+        offsetTable.push(Number(off));
+    }
+
+    const cache = new Map();
+
+    function readRef(offset) {
+        return Number(readUInt(buf, offset, objectRefSize));
+    }
+
+    function readLenAndStart(offset, info) {
+        if (info !== 0x0F) {
+            return { count: info, dataStart: offset + 1 };
+        } else {
+            const intMarker = buf[offset + 1];
+            const intSize = 1 << (intMarker & 0x0F);
+            const count = Number(readUInt(buf, offset + 2, intSize));
+            return { count, dataStart: offset + 2 + intSize };
+        }
+    }
+
+    function parseAt(offset) {
+        const marker = buf[offset];
+        const type = marker >> 4;
+        const info = marker & 0x0F;
+        
+        switch (type) {
+            case 0x0:
+                if (marker === 0x00) return null;
+                if (marker === 0x08) return false;
+                if (marker === 0x09) return true;
+                return undefined;
+            case 0x1: {
+                const size = 1 << info;
+                let v = readUInt(buf, offset + 1, size);
+                if (size === 1 && v >= 128n) v -= 256n;
+                if (size === 2 && v >= 32768n) v -= 65536n;
+                if (size === 4 && v >= 2147483648n) v -= 4294967296n;
+                if (size === 8 && v >= (1n << 63n)) v -= (1n << 64n);
+                return toNum(v);
+            }
+            case 0x2: {
+                const size = 1 << info;
+                const off = offset + 1;
+                if (size === 4) {
+                    return bufReadFloatBE(off);
+                } else {
+                    return bufReadDoubleBE(off);
+                }
+            }
+            case 0x3: {
+                const secs = bufReadDoubleBE(offset + 1);
+                return new Date((secs + 978307200) * 1000);
+            }
+            case 0x4: {
+                const { count, dataStart } = readLenAndStart(offset, info);
+                const bytes = buf.slice(dataStart, dataStart + count);
+                return { __data: true, byteLength: bytes.length }; // تم التعديل لتخفيف استهلاك الذاكرة في المتصفح
+            }
+            case 0x5: {
+                const { count, dataStart } = readLenAndStart(offset, info);
+                let s = '';
+                for (let i = 0; i < count; i++) s += String.fromCharCode(buf[dataStart + i]);
+                return s;
+            }
+            case 0x6: {
+                const { count, dataStart } = readLenAndStart(offset, info);
+                let s = '';
+                for (let i = 0; i < count; i++) {
+                    const cc = (buf[dataStart + i * 2] << 8) | buf[dataStart + i * 2 + 1];
+                    s += String.fromCharCode(cc);
+                }
+                return s;
+            }
+            case 0x8: {
+                const size = info + 1;
+                const v = readUInt(buf, offset + 1, size);
+                return { __uid: toNum(v) };
+            }
+            case 0xA:
+            case 0xB: {
+                const { count, dataStart } = readLenAndStart(offset, info);
+                const arr = [];
+                for (let i = 0; i < count; i++) {
+                    const ref = readRef(dataStart + i * objectRefSize);
+                    arr.push(resolve(ref));
+                }
+                return arr;
+            }
+            case 0xD: {
+                const { count, dataStart } = readLenAndStart(offset, info);
+                const keyRefs = [];
+                const valRefs = [];
+                for (let i = 0; i < count; i++) keyRefs.push(readRef(dataStart + i * objectRefSize));
+                for (let i = 0; i < count; i++) valRefs.push(readRef(dataStart + (count + i) * objectRefSize));
+                const obj = {};
+                for (let i = 0; i < count; i++) {
+                    const k = resolve(keyRefs[i]);
+                    obj[String(k)] = resolve(valRefs[i]);
+                }
+                return obj;
+            }
+            default:
+                return null;
+        }
+    }
+
+    function bufReadFloatBE(off) {
+        return new DataView(buf.buffer, buf.byteOffset + off, 4).getFloat32(0, false);
+    }
+    
+    function bufReadDoubleBE(off) {
+        return new DataView(buf.buffer, buf.byteOffset + off, 8).getFloat64(0, false);
+    }
+
+    function resolve(ref) {
+        if (cache.has(ref)) return cache.get(ref);
+        const off = offsetTable[ref];
+        cache.set(ref, null);
+        const val = parseAt(off);
+        cache.set(ref, val);
+        return val;
+    }
+
+    return resolve(Number(topObject));
+}
+
+// ربط الحدث عند اختيار ملف
+document.getElementById('fileInput').addEventListener('change', function(event) {
+    const files = event.target.files;
+    const outputEl = document.getElementById('output');
+    outputEl.innerHTML = ''; // مسح النتائج السابقة
+
+    if (files.length === 0) return;
+
+    for (const file of files) {
+        const reader = new FileReader();
+        
+        // عند الانتهاء من قراءة الملف
+        reader.onload = function(e) {
+            const arrayBuffer = e.target.result;
+            try {
+                const parsedData = parseBplist(arrayBuffer);
+                const jsonString = JSON.stringify(parsedData, (k, v) => 
+                    (v && v.__data) ? `<بيانات ثنائية: ${v.byteLength} بايت>` : v
+                , 2);
+                
+                outputEl.innerHTML += `<span style="color: #a6e22e;">[نجاح]</span> قراءة الملف: ${file.name}\n${jsonString}\n\n`;
+            } catch (error) {
+                outputEl.innerHTML += `<span class="error">[فشل]</span> قراءة الملف: ${file.name}\nالسبب: ${error.message}\n\n`;
+            }
+        };
+
+        // قراءة الملف كبيانات خام (ArrayBuffer)
+        reader.readAsArrayBuffer(file);
+    }
+});
+</script>
+
+</body>
+</html>
